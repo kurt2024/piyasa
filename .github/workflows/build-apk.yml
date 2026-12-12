@@ -1,4 +1,4 @@
-name: Build FinansRadar Android APK
+name: Build FinansRadar Eco-Battery APK
 
 on:
   push:
@@ -34,16 +34,350 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Ensure AndroidManifest permissions
+      - name: Inject Battery-Friendly Background Price Monitor Service
+        run: |
+          PKG_DIR="android/app/src/main/java/com/fikret/finansradar"
+          mkdir -p "$PKG_DIR"
+
+          cat << 'EOF' > "$PKG_DIR/PriceMonitorService.java"
+          package com.fikret.finansradar;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import androidx.core.app.NotificationCompat;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          public class PriceMonitorService extends Service {
+              public static final String CHANNEL_BG = "finansradar_bg_monitor";
+              public static final String CHANNEL_ALERT = "finansradar_alerts";
+              public static final String PREFS_NAME = "FinansRadarBgPrefs";
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final ExecutorService executor = Executors.newSingleThreadExecutor();
+              private boolean running = false;
+              private long intervalMs = 180000L; // Varsayılan: 3 dakika
+
+              private final Runnable pollTask = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (!running) return;
+                      executor.execute(() -> checkPricesAndAlerts());
+                      handler.postDelayed(this, intervalMs);
+                  }
+              };
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  createChannels();
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent != null && "STOP".equals(intent.getAction())) {
+                      stopAndCleanup();
+                      return START_NOT_STICKY;
+                  }
+
+                  SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                  intervalMs = Math.max(60000L, prefs.getLong("interval_ms", 180000L));
+                  int minLabel = (int) (intervalMs / 60000L);
+
+                  Notification statusNotif = buildStatusNotification("Pil dostu izleme aktif (her " + minLabel + " dk)");
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(1001, statusNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                  } else {
+                      startForeground(1001, statusNotif);
+                  }
+
+                  handler.removeCallbacks(pollTask);
+                  running = true;
+                  handler.post(pollTask);
+                  return START_STICKY;
+              }
+
+              private void stopAndCleanup() {
+                  running = false;
+                  handler.removeCallbacks(pollTask);
+                  stopForeground(true);
+                  stopSelf();
+              }
+
+              private void checkPricesAndAlerts() {
+                  PowerManager.WakeLock shortLock = null;
+                  try {
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      if (pm != null) {
+                          shortLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FinansRadar::PollLock");
+                          shortLock.acquire(15000L); // Yalnızca ağ isteği süresince (maks 15 sn)
+                      }
+
+                      SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                      String alertsJson = prefs.getString("alerts_json", "[]");
+                      JSONArray alerts = new JSONArray(alertsJson);
+
+                      int pendingBefore = countPending(alerts);
+                      if (pendingBefore == 0) {
+                          handler.post(this::stopAndCleanup);
+                          return;
+                      }
+
+                      Map<String, Double> livePrices = fetchLivePrices();
+                      if (livePrices.isEmpty()) return;
+
+                      boolean modified = false;
+                      for (int i = 0; i < alerts.length(); i++) {
+                          JSONObject al = alerts.getJSONObject(i);
+                          if (al.optBoolean("triggered", false)) continue;
+
+                          String assetId = al.optString("assetId");
+                          String dir = al.optString("dir");
+                          double target = al.optDouble("target", 0);
+                          Double current = livePrices.get(assetId);
+
+                          if (current != null && current > 0) {
+                              boolean hit = "above".equals(dir) ? (current >= target) : (current <= target);
+                              if (hit) {
+                                  al.put("triggered", true);
+                                  modified = true;
+                                  String label = al.optString("assetName", assetId);
+                                  String unit = "ONS_ALTIN".equals(assetId) ? "$" : "₺";
+                                  String msg = String.format("%s hedefe ulaştı: %.2f %s", label, current, unit);
+                                  fireHighPriorityAlert("FinansRadar Fiyat Alarmı", msg, (int) (System.currentTimeMillis() % 100000) + 2000);
+                              }
+                          }
+                      }
+
+                      if (modified) {
+                          prefs.edit().putString("alerts_json", alerts.toString()).apply();
+                          if (countPending(alerts) == 0) {
+                              handler.post(this::stopAndCleanup);
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      if (shortLock != null && shortLock.isHeld()) {
+                          shortLock.release();
+                      }
+                  }
+              }
+
+              private int countPending(JSONArray alerts) {
+                  int count = 0;
+                  for (int i = 0; i < alerts.length(); i++) {
+                      JSONObject obj = alerts.optJSONObject(i);
+                      if (obj != null && !obj.optBoolean("triggered", false)) count++;
+                  }
+                  return count;
+              }
+
+              private Map<String, Double> fetchLivePrices() {
+                  Map<String, Double> map = new HashMap<>();
+                  try {
+                      String raw = httpGet("https://finans.truncgil.com/today.json");
+                      JSONObject root = new JSONObject(raw);
+                      double usd = parseTrNumber(getJsonField(root, "USD", "Satış"));
+                      double eur = parseTrNumber(getJsonField(root, "EUR", "Satış"));
+                      double gram = parseTrNumber(getJsonField(root, "gram-altin", "Satış"));
+                      double ceyrek = parseTrNumber(getJsonField(root, "ceyrek-altin", "Satış"));
+                      double yarim = parseTrNumber(getJsonField(root, "yarim-altin", "Satış"));
+                      double tam = parseTrNumber(getJsonField(root, "tam-altin", "Satış"));
+                      double ons = parseTrNumber(getJsonField(root, "ONS", "Satış"));
+
+                      if (usd > 0) map.put("USD", usd);
+                      if (eur > 0) map.put("EUR", eur);
+                      if (gram > 0) {
+                          map.put("GRAM_ALTIN", gram);
+                          map.put("CEYREK_ALTIN", ceyrek > 0 ? ceyrek : gram * 1.635);
+                          map.put("YARIM_ALTIN", yarim > 0 ? yarim : (gram * 1.635) * 2);
+                          map.put("TAM_ALTIN", tam > 0 ? tam : (gram * 1.635) * 4);
+                      }
+                      if (ons > 0) map.put("ONS_ALTIN", ons);
+                  } catch (Exception ignored) {}
+                  return map;
+              }
+
+              private String getJsonField(JSONObject root, String key, String subKey) {
+                  JSONObject obj = root.optJSONObject(key);
+                  return obj != null ? obj.optString(subKey, "") : "";
+              }
+
+              private double parseTrNumber(String s) {
+                  if (s == null || s.isEmpty()) return 0;
+                  try {
+                      String clean = s.replaceAll("\\s+", "").replace(".", "").replace(",", ".").replaceAll("[^0-9.-]", "");
+                      return Double.parseDouble(clean);
+                  } catch (Exception e) {
+                      return 0;
+                  }
+              }
+
+              private String httpGet(String urlStr) throws Exception {
+                  URL url = new URL(urlStr);
+                  HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                  conn.setConnectTimeout(6500);
+                  conn.setReadTimeout(6500);
+                  conn.setRequestProperty("User-Agent", "FinansRadarAndroid/1.3");
+                  BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                  StringBuilder sb = new StringBuilder();
+                  String line;
+                  while ((line = br.readLine()) != null) sb.append(line);
+                  br.close();
+                  return sb.toString();
+              }
+
+              private void createChannels() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm == null) return;
+
+                      NotificationChannel bgChan = new NotificationChannel(
+                          CHANNEL_BG, "Arka Plan Fiyat İzleme", NotificationManager.IMPORTANCE_LOW
+                      );
+                      nm.createNotificationChannel(bgChan);
+
+                      NotificationChannel alertChan = new NotificationChannel(
+                          CHANNEL_ALERT, "Hedef Fiyat Alarmları", NotificationManager.IMPORTANCE_HIGH
+                      );
+                      alertChan.enableVibration(true);
+                      nm.createNotificationChannel(alertChan);
+                  }
+              }
+
+              private Notification buildStatusNotification(String text) {
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE);
+                  return new NotificationCompat.Builder(this, CHANNEL_BG)
+                      .setContentTitle("FinansRadar · Pil Dostu Mod")
+                      .setContentText(text)
+                      .setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .setContentIntent(pi)
+                      .setOngoing(true)
+                      .build();
+              }
+
+              private void fireHighPriorityAlert(String title, String body, int id) {
+                  NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (nm == null) return;
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  PendingIntent pi = PendingIntent.getActivity(this, id, openIntent, PendingIntent.FLAG_IMMUTABLE);
+                  Notification notif = new NotificationCompat.Builder(this, CHANNEL_ALERT)
+                      .setContentTitle(title)
+                      .setContentText(body)
+                      .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                      .setPriority(NotificationCompat.PRIORITY_HIGH)
+                      .setDefaults(Notification.DEFAULT_ALL)
+                      .setAutoCancel(true)
+                      .setContentIntent(pi)
+                      .build();
+                  nm.notify(id, notif);
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  handler.removeCallbacks(pollTask);
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > "$PKG_DIR/MainActivity.java"
+          package com.fikret.finansradar;
+
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  if (this.bridge != null && this.bridge.getWebView() != null) {
+                      this.bridge.getWebView().addJavascriptInterface(new NativeAlertBridge(), "FinansNative");
+                  }
+              }
+
+              public class NativeAlertBridge {
+                  @JavascriptInterface
+                  public void syncAlerts(String alertsJson, boolean enableService, long intervalMs) {
+                      SharedPreferences prefs = getSharedPreferences(PriceMonitorService.PREFS_NAME, MODE_PRIVATE);
+                      prefs.edit()
+                          .putString("alerts_json", alertsJson)
+                          .putLong("interval_ms", Math.max(60000L, intervalMs))
+                          .apply();
+
+                      Intent svc = new Intent(MainActivity.this, PriceMonitorService.class);
+                      if (enableService) {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              startForegroundService(svc);
+                          } else {
+                              startService(svc);
+                          }
+                      } else {
+                          svc.setAction("STOP");
+                          startService(svc);
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public String getSyncedAlerts() {
+                      SharedPreferences prefs = getSharedPreferences(PriceMonitorService.PREFS_NAME, MODE_PRIVATE);
+                      return prefs.getString("alerts_json", "[]");
+                  }
+              }
+          }
+          EOF
+
+      - name: Configure AndroidManifest permissions and service
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
-          for PERM in "android.permission.INTERNET" "android.permission.POST_NOTIFICATIONS" "android.permission.VIBRATE" "android.permission.SCHEDULE_EXACT_ALARM"; do
+          for PERM in \
+            "android.permission.INTERNET" \
+            "android.permission.POST_NOTIFICATIONS" \
+            "android.permission.VIBRATE" \
+            "android.permission.WAKE_LOCK" \
+            "android.permission.FOREGROUND_SERVICE" \
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC"; do
             if ! grep -q "$PERM" "$MANIFEST"; then
               sed -i "s|<application|<uses-permission android:name=\"$PERM\" />\n    <application|" "$MANIFEST"
             fi
           done
+
           if ! grep -q "android:usesCleartextTraffic" "$MANIFEST"; then
             sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
+          fi
+
+          if ! grep -q "PriceMonitorService" "$MANIFEST"; then
+            sed -i 's|</application>|    <service android:name=".PriceMonitorService" android:enabled="true" android:exported="false" android:foregroundServiceType="dataSync" />\n    </application>|' "$MANIFEST"
           fi
 
       - name: Grant execute permission for gradlew
@@ -57,5 +391,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FinansRadar-debug-apk
+          name: FinansRadar-EcoAlert-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
